@@ -1,0 +1,12 @@
+__pycache__/
+*.pyc
+build/
+dist/
+*.spec
+vlc/
+config.json
+remote_py/
+playlist.xspf
+接口原始资料.json
+报告.csv
+测试日志.txt
