@@ -13,6 +13,10 @@ for _m in ("uuid","base64","random","gzip","zlib","lzma","hmac","ssl","struct","
     try: __import__(_m)
     except Exception: pass
 
+try:
+    import ctypes as _ct
+    _ct.windll.kernel32.SetErrorMode(0x0001|0x0002|0x8000)  # 抑制Windows加载失败弹窗
+except Exception: pass
 CACHE_KEY=b"v7v3Oju2im52AQD1"
 def _aes_cbc(data,key,iv,encrypt=True):
     from Crypto.Cipher import AES
@@ -30,6 +34,11 @@ def load_spider(path,ext=""):
         spec=importlib.util.spec_from_file_location("userspider_"+tag,path)
         mod=importlib.util.module_from_spec(spec); spec.loader.exec_module(mod)
     spider=mod.Spider()
+    try:
+        redir_url("http://127.0.0.1/","warmup")
+        _CUR_SPIDER[0]=spider
+        spider.getProxyUrl=lambda: f"http://127.0.0.1:{_REDIR_PORT[0]}/proxy?do=py"
+    except Exception: pass
     if isinstance(ext,(dict,list)): ext=json.dumps(ext,ensure_ascii=False)
     try: spider.init(ext or "")
     except Exception: pass
@@ -164,13 +173,27 @@ def resolve_ext(ext,base_url):
         return urljoin(base_url,ext)
     return ext or ""
 
-_REDIR={}; _REDIR_PORT=[0]
+_REDIR={}; _REDIR_PORT=[0]; _CUR_SPIDER=[None]
 def redir_url(real,title):
     import http.server,threading as _th
     from urllib.parse import quote,urlparse
     if not _REDIR_PORT[0]:
         class H(http.server.BaseHTTPRequestHandler):
             def do_GET(self):
+                if self.path.startswith("/proxy"):
+                    from urllib.parse import urlparse as _up,parse_qs
+                    q={k:v[0] for k,v in parse_qs(_up(self.path).query).items()}
+                    sp=_CUR_SPIDER[0]
+                    try:
+                        r=sp.localProxy(q) if sp else None
+                        code,ct,body=r[0],r[1],r[2]
+                        if isinstance(body,str): body=body.encode()
+                        self.send_response(code); self.send_header("Content-Type",ct)
+                        self.send_header("Content-Length",str(len(body))); self.end_headers()
+                        self.wfile.write(body)
+                    except Exception:
+                        self.send_response(502); self.end_headers()
+                    return
                 token=urlparse(self.path).path.strip("/").split("/")[0]
                 real=_REDIR.get(token)
                 if not real: self.send_response(404); self.end_headers(); return
@@ -276,7 +299,7 @@ def call_search(spider,kw):
 class App(tk.Tk):
     def __init__(self):
         super().__init__()
-        self.title("PY影视播放器")
+        self.title("PY影视")
         self.geometry("1180x760")
         self.minsize(920,600)
 
@@ -730,7 +753,7 @@ class App(tk.Tk):
         if count is not None: parts.append(f"详情{count}条")
         text=" / ".join(parts)
         self.current_source.config(text=text)
-        self.title("PY影视播放器 - "+text)
+        self.title("PY影视 - "+text)
     def _err_status(self,prefix,e):
         msg=str(e)
         if "SSL" in msg or "ssl" in msg: msg="连接失败（SSL握手被源站拒绝），换个分类或稍后再试"
@@ -922,6 +945,14 @@ class App(tk.Tk):
         try: self.wall_canvas.yview_scroll(int(-e.delta/120),"units")
         except Exception: pass
     def turn_page(self,d):
+        # 按页渲染:分类模式翻页才拉那一页,不后台全拉
+        if getattr(self,"_cat_spider",None) is not None and getattr(self,"_cat_pagecount",1)>1:
+            new=min(max(1,getattr(self,"_cat_pg",1)+d),self._cat_pagecount)
+            if new!=getattr(self,"_cat_pg",1):
+                self._cat_pg=new; spider=self._cat_spider; tid=self._cat_tid
+                self.status.config(text="加载中…")
+                self.run_async(lambda:spider.categoryContent(tid,new,False,{}),self.on_list)
+            return
         pages=max(1,(len(getattr(self,"vods",[]))+self._page_size-1)//self._page_size)
         new=min(max(0,self._page+d),pages-1)
         if new!=self._page:
@@ -1042,7 +1073,7 @@ class App(tk.Tk):
     def load_cat(self):
         self._cat_label=self.cats.get(); self._refresh_current()
         tid=self.cat_ids[self.cats.current()]
-        self._cat_tid=tid; self._cat_spider=self.spider
+        self._cat_tid=tid; self._cat_spider=self.spider; self._cat_pg=1
         self.status.config(text="加载中…")
         self.run_async(lambda:self.spider.categoryContent(tid,1,False,{}),self.on_list)
     def delete_search_hist(self):
@@ -1084,6 +1115,14 @@ class App(tk.Tk):
             self.status.config(text="先点「源目录」选PY文件夹，再多源搜索"); return
         self.status.config(text=f"多源搜索中 0/{len(files)}，找到0条")
         def one(path):
+            # 安卓.so源在Windows加载会弹损坏映像框,多源搜索直接跳过不加载
+            try:
+                txt=open(path,encoding="utf-8",errors="ignore").read()
+                if ".so" in txt and ("ctypes" in txt or "CDLL" in txt or "tdlib" in txt):
+                    return []
+                if "java.jclass" in txt or "from java" in txt:
+                    return []
+            except Exception: pass
             spider=load_spider(path)
             r=call_search(spider,kw)
             out=[]
@@ -1127,29 +1166,12 @@ class App(tk.Tk):
     def on_list(self,r):
         if isinstance(r,Exception): self._err_status("列表加载失败",r); return
         self.vods=r.get("list") or []; self._page=0; self._shown=30
+        if not hasattr(self,"_cat_pg"): self._cat_pg=1
         self.show_wall(); self.render_wall(); self._refresh_current(len(self.vods))
         self.status.config(text="已加载，单击看详情")
-        try: pagecount=int(r.get("pagecount") or 0)
-        except Exception: pagecount=0
-        if pagecount>1 and getattr(self,"_cat_spider",None) is not None:
-            spider=self._cat_spider; tid=self._cat_tid
-            self._fill_gen=getattr(self,"_fill_gen",0)+1; gen=self._fill_gen
-            def work():
-                seen={str(v.get("vod_id")) for v in self.vods}
-                for pg in range(2,min(pagecount,20)+1):
-                    try: rr=spider.categoryContent(tid,pg,False,{})
-                    except Exception: break
-                    items=[v for v in (rr.get("list") or []) if str(v.get("vod_id")) not in seen]
-                    if not items: break
-                    seen.update(str(v.get("vod_id")) for v in items)
-                    def apply(items=items,gen=gen):
-                        if gen!=getattr(self,"_fill_gen",0): return
-                        self.vods.extend(items)
-                        total=len(self.vods); pages=max(1,(total+self._page_size-1)//self._page_size)
-                        self.page_label.config(text=f"第{self._page+1}/{pages}页 · 共{total}个")
-                        self._refresh_current(total)
-                    self._ui(apply)
-            threading.Thread(target=work,daemon=True).start()
+        try: self._cat_pagecount=int(r.get("pagecount") or 1)
+        except Exception: self._cat_pagecount=1
+        self.page_label.config(text=f"第{self._cat_pg}/{self._cat_pagecount}页 · 本页{len(self.vods)}个")
     def detail(self,idx=None):
         if idx is None or not (0<=idx<len(self.vods)): return
         vod=self.vods[idx]; vid=vod.get("vod_id")
@@ -1272,7 +1294,7 @@ class App(tk.Tk):
                         "name":names[k] if k<len(names) else f"第{k+1}集"}]
                 ctx["items"]=items; ctx["start_pos"]=0; ctx["line"]=line
                 ctx["eps"]=eps; ctx["names"]=names; ctx["index"]=k
-                ctx["pending"]=[jj for jj in range(len(eps)) if jj!=k]
+                ctx["pending"]=list(range(k+1,len(eps)))+list(range(0,k))  # 当前集后先补,下一集顺序才对
                 return ([items[0]["url"]],items[0]["header"],ctx)
             raise last_err or ValueError("所有线路都没取到播放地址")
         self.run_async(go,self.on_play)
@@ -1379,7 +1401,8 @@ class App(tk.Tk):
                         try:
                             jj,u,h=fut.result(); found[jj]=(u,h)
                         except Exception: pass
-            for jj in sorted(found):
+            for jj in pending:
+                if jj not in found: continue
                 if ctx["token"]!=self.play_token: break
                 u,h=found[jj]
                 ep_name=ctx["names"][jj] if jj<len(ctx["names"]) else f"第{jj+1}集"
